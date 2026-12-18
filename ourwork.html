@@ -127,6 +127,11 @@
     align-items: stretch;
 }
 
+/* Writing cards keep the same width as one presentation card, even when alone */
+.writing-grid .pres-card {
+    flex: 0 1 calc((100% - 3em) / 3);
+    min-width: 280px;
+}
 .pres-card {
     flex: 1 1 280px;
     background: var(--color-bg-card);
@@ -298,6 +303,27 @@
         </div>
       </div>
 
+    </div>
+
+    <!-- Writing section -->
+    <div class="section-heading">
+      <h2>Writing</h2>
+    </div>
+    <p class="section-intro">Essays and commentary.</p>
+    <div class="pres-grid writing-grid">
+      <a href="progressive_pacing_responsible_rollout.html" class="pres-card">
+        <div class="pres-card-header">
+          <i class="fa fa-pencil pres-type-icon" aria-hidden="true"></i>
+          <div class="pres-meta-text">
+            <h3>Essay</h3>
+            <p>December 2026 &mdash; AI &amp; Science</p>
+          </div>
+        </div>
+        <div class="pres-card-body">
+          <h4>Progressive Pacing Includes Responsible Rollout</h4>
+          <p>An alternative way to introduce and test powerful AI models is to put them in the hands of people who can use them for good.</p>
+        </div>
+      </a>
     </div>
 
     <!-- Presentations section -->
