@@ -66,6 +66,26 @@
     if (!btn) return;
     btn.textContent = localStorage.getItem('theme') === 'dark' ? '🌙' : '☀️';
 })();
+
+// Easter egg: double-click (or double-tap) the logo for some weather.
+// The logo is a link, so a plain click waits 300 ms to see if a second one follows.
+(function() {
+    var logo = document.querySelector('.header .logo a'), timer = null;
+    if (!logo) return;
+    logo.style.touchAction = 'manipulation'; // no double-tap zoom
+    logo.addEventListener('click', function(e) {
+        // keyboard (detail 0) and open-in-new-tab clicks behave normally
+        if (e.detail === 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        e.preventDefault();
+        if (timer) {
+            clearTimeout(timer);
+            timer = null;
+            location.href = '/storm.html';
+        } else {
+            timer = setTimeout(function() { timer = null; location.href = logo.href; }, 300);
+        }
+    });
+})();
 </script>
 
 </body> </html>

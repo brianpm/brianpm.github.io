@@ -1,0 +1,590 @@
+<!DOCTYPE HTML>
+<html lang="en">
+<head>
+<title>after the rain</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<link rel="icon" type="image/x-icon" href="favicon.ico">
+<link rel="icon" type="image/png" sizes="16x16" href="favicon-16x16.png">
+<link rel="icon" type="image/png" sizes="32x32" href="favicon-32x32.png">
+<link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
+<link href="css/bootstrap.css" rel="stylesheet" type="text/css" media="all">
+<link href="css/style.css" rel="stylesheet" type="text/css" media="all">
+<link href="https://fonts.googleapis.com/css?family=Lato:100,300,400,700,900" rel="stylesheet" type="text/css">
+<script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/v4-shims.min.css">
+<script src="js/theme.js"></script>
+<style>
+html, body { height: 100%; overflow: hidden; }
+/* The gradient is what shows if WebGL2 is missing. */
+body { padding-top: 0; background: linear-gradient(var(--color-accent-blue), var(--color-bg-page)); }
+[data-theme="dark"] body { background: linear-gradient(var(--color-footer-bg), var(--color-bg-card)); }
+#sky { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+.header { position: relative; z-index: 1; }
+</style>
+</head>
+<body>
+<canvas id="sky" role="img" aria-label="View through a window: a rainstorm over mountains in dark mode, a clearing storm with a double rainbow in light mode"></canvas>
+<div id="nav-placeholder">
+  <script>
+  $.get("navigation.html", function(data){
+    $("#nav-placeholder").replaceWith(data);
+  });
+  </script>
+</div>
+
+<!-- Pass 1: the world. Linear HDR colour in rgb; how strongly each pixel responds to lightning in a. -->
+<script type="x-shader" id="scene-fs">#version 300 es
+precision highp float;
+precision highp sampler3D;
+uniform vec2 uRes;
+uniform float uTime, uStorm, uFrame, uBlend, uEye;
+uniform vec3 uBolt;
+uniform sampler3D uNoise;
+uniform sampler2D uHeight, uPrev;
+out vec4 o;
+
+const float SUN_EL = 0.244;            // 14 deg: low enough for a tall bow
+const float BASE = 1500., TOP = 4600.; // cloud layer, metres
+const float FAR = 26000.;
+const float LAKE = -14.;
+
+float ign(vec2 p){ return fract(52.9829189*fract(dot(p, vec2(.06711056,.00583715)))); }
+float remap(float v, float a, float b){ return clamp((v-a)/(b-a), 0., 1.); }
+vec3 sunDir(){ float az=.16; return vec3(sin(az)*cos(SUN_EL), sin(SUN_EL), -cos(az)*cos(SUN_EL)); }
+
+// ---- terrain: 32 km heightmap, x in [-16,16] km, z in [-2,30] km ----
+float ground(vec2 p){ return texture(uHeight, (p+vec2(16000.,2000.))/32000.).r; }
+float trees(vec2 p){
+  float m = texture(uNoise, vec3(p*.00045, .3)).r;
+  float d = texture(uNoise, vec3(p*.012, .7)).g;
+  return smoothstep(.50,.60,m) * smoothstep(.15,.65,d) * smoothstep(350.,650.,p.y);
+}
+float land(vec2 p){ float g = ground(p); return g + 11.*trees(p)*smoothstep(LAKE+1.,LAKE+4.,g); }
+
+float hitLand(vec3 ro, vec3 rd){
+  if (rd.y > .32) return FAR;
+  float t = 20., prev = t;
+  for (int i=0;i<230;i++){
+    vec3 p = ro+rd*t;
+    float d = p.y-land(p.xz);
+    if (d < 0.){
+      float a=prev, b=t;
+      for (int k=0;k<6;k++){ float m=.5*(a+b); vec3 q=ro+rd*m; if (q.y<land(q.xz)) b=m; else a=m; }
+      return b;
+    }
+    prev = t;
+    t += max(d*.4, t<3000. ? 3.+t*.035 : t*.011); // long strides over the plain, fine ones in the peaks
+    if (t>FAR) return FAR;
+  }
+  return FAR;
+}
+
+// ---- clouds ----
+float retreat(vec3 p, float big){ return smoothstep(2600., 6800., p.z+(big-.5)*5000.); }
+float cloud(vec3 p, bool fine){
+  float h = (p.y-BASE)/(TOP-BASE);
+  if (h<0.||h>1.) return 0.;
+  vec3 w = p + vec3(uTime*22., 0., uTime*9.);
+  float big = texture(uNoise, vec3(w.xz*.000021, .15)).r;
+  // Clearing: broken cloud overhead, the storm itself retreating beyond the peaks.
+  float back = retreat(p, big);
+  float cover = mix(mix(.34, .86, back) + (big-.5)*.7, .80+(big-.5)*.35, uStorm);
+  float shape = smoothstep(0.,.10,h) * (1.-smoothstep(mix(.35,.8,cover),1.,h));
+  float n = texture(uNoise, w*vec3(.00009,.00013,.00009)).r;
+  float d = remap(n*shape, 1.-cover, 1.);
+  if (d<=0.) return 0.;
+  if (fine){
+    float e = texture(uNoise, w*.00052).g*.65 + texture(uNoise, w*.0017).g*.35;
+    d = remap(d, e*.62*(1.-d), 1.);
+  }
+  return d;
+}
+
+float shaft(vec3 rd){ // distant rain curtains under the retreating storm
+  float az = atan(rd.x, rd.z);
+  float a = texture(uNoise, vec3(az*.55+uTime*.0006, .4, .2)).r;
+  float b = texture(uNoise, vec3(az*3.+rd.y*.5+uTime*.002, rd.y*.12, .6)).r;
+  return smoothstep(.32,.68,a)*(.6+.4*b);
+}
+
+// ---- rainbow ----
+// Each colour has a sharp caustic at its own angle, then a tail toward the inside of the
+// primary (outside of the secondary). The overlap makes the bright interior, and the gap
+// between the bows is Alexander's dark band.
+float caustic(float x, float w, float tail){ // x>0 is the lit side, degrees
+  return smoothstep(-.35,.15,x)*(tail*exp(-max(x,0.)/16.) + (1.-tail)*exp(-pow(max(x,0.)/w,1.6)));
+}
+vec3 bow(float a){
+  vec3 p = vec3(caustic(42.3-a,.95,.12)+.22*exp(-pow((a-40.1)/.45,2.)), caustic(41.55-a,.80,.12), caustic(40.75-a,.85,.12));
+  vec3 s = vec3(caustic(a-50.4,1.3,.10), caustic(a-51.6,1.3,.10), caustic(a-53.0,1.5,.10));
+  return p + .40*s;
+}
+
+vec3 shadeLand(vec3 p, float t, vec3 sun, vec3 sunCol, vec3 ambCol, out float flash){
+  float e = max(5., t*.0025);
+  vec2 ex = vec2(e,0.), ez = vec2(0.,e);
+  vec3 g = normalize(vec3(ground(p.xz-ex)-ground(p.xz+ex), 2.*e, ground(p.xz-ez)-ground(p.xz+ez)));
+  vec3 n = normalize(vec3(land(p.xz-ex)-land(p.xz+ex), 2.*e, land(p.xz-ez)-land(p.xz+ez)));
+  float hgt = ground(p.xz);
+  float d1 = texture(uNoise, p*.0011).r;
+  float d2 = texture(uNoise, p*vec3(.0052,.0075,.0052)).g;
+  float d3 = texture(uNoise, vec3(p.xz*.031,.9)).g;
+  float d4 = texture(uNoise, vec3(p.xz*.17,.4)).g;
+  float near = exp(-t/600.);
+  float d5 = texture(uNoise, vec3(p.xz*vec2(.62,.35),.6)).g;
+  float d = mix(d2, d2*.25+d3*.25+smoothstep(.1,.75,d4)*.3+smoothstep(.1,.75,d5)*.35, near);
+  // rock is rougher than the heightmap can hold, so bump the normal
+  float b1 = texture(uNoise, (p+vec3(9.,0.,0.))*vec3(.0052,.0075,.0052)).g, b2 = texture(uNoise, (p+vec3(0.,0.,9.))*vec3(.0052,.0075,.0052)).g;
+  n = normalize(n + 2.2*vec3(d2-b1, 0., d2-b2)*smoothstep(.95,.75,g.y));
+  float steep = smoothstep(.84,.66,g.y+.22*(d2-.4));
+  vec3 grass = mix(vec3(.060,.095,.026), vec3(.150,.150,.055), smoothstep(.3,.7,d1)) * (.12+1.6*d);
+  vec3 alb = mix(grass, vec3(.020,.036,.018)*(.5+1.2*d2), smoothstep(.0,.3,trees(p.xz)));
+  float wood = smoothstep(.30,.50,d1+.35*(d2-.4))*smoothstep(40.,160.,hgt)*(1.-smoothstep(820.,1080.,hgt+420.*(d2-.4)));
+  alb = mix(alb, vec3(.022,.040,.022)*(.4+1.3*d2), wood);
+  alb = mix(alb, vec3(.125,.115,.110)*(.45+1.1*d2), steep*(1.-.6*wood));
+  alb = mix(alb, vec3(.70,.75,.82), smoothstep(900.,1300.,hgt+500.*(d2-.4))*(1.-.85*steep));
+  alb = mix(alb, vec3(.11,.095,.07), smoothstep(LAKE+4.,LAKE+1.,hgt)); // shore
+  vec3 sp = p + sun*((BASE+700.-p.y)/sun.y);
+  float shade = exp(-9.*cloud(sp,false));
+  vec3 hs = p + sun*220.;
+  shade *= smoothstep(-30.,20., hs.y-ground(hs.xz));
+  shade *= mix(.30, 1., smoothstep(150., 1000., t+500.*(d1-.5))); // we stand under the last of the cloud
+  flash = .10*dot(alb, vec3(1.))*n.y;
+  return alb*(sunCol*max(dot(n,sun),0.)*mix(.12,1.,shade)*1.25 + ambCol*(.55+.45*n.y));
+}
+
+void main(){
+  vec2 jit = fract(vec2(.7548777,.5698403)*uFrame)-.5;
+  vec2 q = (2.*(gl_FragCoord.xy+jit)-uRes)/uRes.y;
+  float f = max(uRes.x/uRes.y/1.15, 1.35);
+  float pitch = .335;
+  vec3 rd = normalize(vec3(q, f));
+  rd = vec3(rd.x, rd.y*cos(pitch)+rd.z*sin(pitch), rd.z*cos(pitch)-rd.y*sin(pitch));
+  vec3 ro = vec3(0., uEye, 0.);
+  vec3 sun = sunDir();
+  float s = uStorm, clear = 1.-s;
+
+  vec3 sunCol = vec3(3.6,2.75,1.85)*clear*clear;
+  vec3 ambCol = mix(vec3(.42,.55,.78), vec3(.060,.074,.095), s);
+  vec3 mist   = mix(vec3(.50,.60,.74), vec3(.062,.075,.094), s);
+
+  // clear sky
+  float up = max(rd.y,0.);
+  vec3 col = mix(vec3(.50,.68,.92), vec3(.085,.21,.56), 1.-exp(-up*3.2));
+  col = mix(col, vec3(.05,.06,.08), s);
+  float flash = 0.;
+
+  float t = hitLand(ro, rd);
+  // lake: a flat sheet that mirrors sky and mountains
+  float tl = rd.y<0. ? (LAKE-ro.y)/rd.y : FAR;
+  if (tl < t){
+    t = tl;
+    vec3 p = ro+rd*t;
+    vec2 rip = vec2(texture(uNoise, vec3(p.xz*.004+uTime*.004,.2)).g, texture(uNoise, vec3(p.xz*.004-uTime*.003,.8)).g)-.4;
+    vec3 n = normalize(vec3(rip.x*.05, 1., rip.y*.09));
+    vec3 rr = reflect(rd, n); rr.y = abs(rr.y);
+    float tr = hitLand(p, rr);
+    vec3 above = mix(vec3(.20,.25,.33), mix(vec3(.50,.68,.92), vec3(.085,.21,.56), 1.-exp(-rr.y*3.2)), smoothstep(.12,.6,rr.y));
+    above = mix(above, mist*.9, s);
+    if (tr < FAR) above = mix(shadeLand(p+rr*tr, tr, sun, sunCol, ambCol, flash), mist, 1.-exp(-(t+tr)*mix(1./32000.,1./5200.,s)));
+    float fres = .03+.97*pow(1.-max(-rd.y,0.),5.);
+    col = mix(vec3(.018,.035,.040)*(sunCol*.25+ambCol), above, fres);
+    flash = .12;
+    col = mix(col, mist, 1.-exp(-t*mix(1./32000., 1./5200., s)));
+  } else if (t < FAR){
+    col = shadeLand(ro+rd*t, t, sun, sunCol, ambCol, flash);
+    float fog = 1.-exp(-t*mix(1./32000., 1./5200., s));
+    col = mix(col, mist, fog);
+    flash = mix(flash, .16, fog);
+  }
+
+  // clouds, marched in front of whatever we have so far
+  if (rd.y > .008){
+    float t0 = (BASE-ro.y)/rd.y, t1 = min(min((TOP-ro.y)/rd.y, 42000.), t<FAR ? t : 1e9);
+    if (t0 < t1){
+      t1 = min(t1, t0+16000.);
+      const int N = 34;
+      float dt = (t1-t0)/float(N);
+      float ti = t0 + dt*fract(ign(gl_FragCoord.xy)+uFrame*.61803);
+      vec3 L = normalize(mix(sun, vec3(0,1,0), s));
+      vec3 acc = vec3(0.); float T = 1., fl = 0., depth = 0., wsum = 0.;
+      for (int i=0;i<N;i++){
+        vec3 p = ro+rd*ti;
+        float d = cloud(p,true);
+        if (d>0.){
+          float tau = 0., ls = 110.;
+          for (int k=0;k<4;k++){ tau += cloud(p+L*ls, false)*ls; ls *= 2.1; }
+          float h = (p.y-BASE)/(TOP-BASE);
+          // two exponentials stand in for multiple scattering
+          float lit = .75*exp(-tau*.0052)+.25*exp(-tau*.0011);
+          // the storm wall is shaded by its own bulk; only its crown still catches the sun
+          float wall = retreat(p,.5)*(1.-s), sunny = mix(1., mix(.02,.65,smoothstep(.45,.95,h)), wall);
+          vec3 src = sunCol*lit*.62*sunny + ambCol*mix(1.,.27,wall)*mix(.42,1.05,smoothstep(0.,.8,h))*mix(1.,.12+2.1*exp(-tau*.0021),s);
+          float a = 1.-exp(-d*dt*.0065);
+          acc += T*a*src;
+          vec3 bv = (p-uBolt)/2300.;
+          fl += T*a*exp(-dot(bv,bv));
+          depth += T*a*ti; wsum += T*a;
+          T *= 1.-a;
+          if (T<.02) break;
+        }
+        ti += dt;
+      }
+      float cd = wsum>0. ? depth/wsum : t0;
+      float fog = 1.-exp(-cd*mix(1./60000., 1./20000., s));
+      acc = mix(acc, mist*(1.-T), fog);
+      col = col*T + acc;
+      flash = flash*T + fl*1.6;
+    }
+  }
+
+  // horizon haze and rain curtains, only in front of sky and distant land
+  float far = smoothstep(7000., 20000., t);
+  float low = exp(-max(rd.y,0.)*mix(9.,8.,s));
+  col = mix(col, mist, low*far*mix(t<FAR ? .10 : .25,.7,s));
+  float cur = shaft(rd)*far*smoothstep(.42,.10,rd.y);
+  col = mix(col, mix(vec3(.13,.17,.23), vec3(.035,.043,.056), s), cur*(t<FAR ? .25 : .6));
+
+  // rainbow: centred on the antisolar point, needs sunlight and falling rain
+  float ang = degrees(acos(clamp(dot(rd,-sun),-1.,1.)));
+  float on = smoothstep(.45,.0,s);
+  float veil = smoothstep(2500., 9000., t);            // little rain between us and the near hills
+  float patchy = .72+.28*texture(uNoise, vec3(rd.xy*.35, uTime*.002)).r + .25*cur;
+  col += bow(ang)*vec3(.36,.31,.33)*on*veil*patchy;
+
+  vec4 now = vec4(max(col,0.), flash);
+  // The camera never moves, so blending with history gives free antialiasing and denoising.
+  o = mix(texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0), now, uBlend);
+}
+</script>
+
+<!-- Pass 2: the window. Drops refract pass 1, condensation blurs it. -->
+<script type="x-shader" id="glass-fs">#version 300 es
+precision highp float;
+uniform vec2 uRes;
+uniform float uTime, uStorm, uFlash;
+uniform sampler2D uScene;
+out vec4 o;
+
+vec3 h3(vec2 p){
+  vec3 q = fract(p.xyx*vec3(.1031,.1030,.0973)); q += dot(q,q.yxz+33.33);
+  return fract((q.xxy+q.yzz)*q.zyx);
+}
+
+// Every drop function returns (surface slope xy, coverage).
+vec3 bead(vec2 d, float r){
+  float l = length(d)/max(r,1e-4);
+  return vec3(d/max(r,1e-4)*(.35+.65*l*l), 1.-smoothstep(.86,1.,l));
+}
+
+vec3 sitting(vec2 p, float scale, float amount, float seed){
+  p *= scale; vec2 id = floor(p); vec3 h = h3(id+seed), g = h3(id+seed+71.);
+  if (g.x > amount) return vec3(0.);
+  float life = fract(uTime*(.012+.02*g.y)+h.z);
+  float r = (.09+.25*g.z*g.z)*smoothstep(0.,.12,life)*(1.-smoothstep(.9,1.,life));
+  vec2 d = fract(p)-(.36+.28*h.xy);
+  float a = atan(d.y,d.x);
+  r *= 1.+.10*sin(a*2.+h.x*6.3)+.05*sin(a*3.+h.y*6.3);
+  return bead(d, r);
+}
+
+// A drop that creeps, slips, and leaves beads behind. w = wiped strip of glass.
+vec3 running(vec2 p, float cols, float amount, float seed, inout float w){
+  p.x *= cols; float id = floor(p.x); vec3 h = h3(vec2(id,seed)); float u = uTime*(.035+.05*h.y)+h.x*9.;
+  float run = floor(u), k = fract(u);
+  vec3 g = h3(vec2(id*3.1+run*7.7, seed+5.));
+  if (g.x > amount) return vec3(0.);
+  float Y = 1.12-1.5*(k+.0235*sin(k*40.+h.z*6.));
+  float r = .11+.10*g.y;
+  float x0 = .3+.4*g.z;
+  float path = x0+.09*sin(p.y*9.+g.y*20.)+.035*sin(p.y*23.+g.z*20.);
+  float dx = fract(p.x)-path, above = p.y-Y;
+  // head: rounder below, tapering above
+  vec2 d = vec2(dx, above*cols*(above>0.?.62:1.));
+  vec3 res = bead(d, r);
+  float trail = smoothstep(0.,.02,above)*exp(-above*2.6);
+  w = max(w, trail*smoothstep(r*.95,r*.55,abs(dx)));
+  float n = cols*3.2, by = floor(p.y*n);
+  vec3 b = h3(vec2(by+run*13., id+seed));
+  float br = r*(.18+.42*b.x)*trail*step(.35,b.y);
+  vec3 tb = bead(vec2(dx+(b.z-.5)*r*.5, (fract(p.y*n)-.5)/n*cols), br);
+  return res.z>.01 ? res : tb;
+}
+
+vec3 blurred(vec2 uv, float lod){
+  if (lod < .3) return textureLod(uScene, uv, 0.).rgb;
+  vec2 px = exp2(lod)/vec2(textureSize(uScene,0));
+  vec3 c = vec3(0.);
+  for (int i=0;i<8;i++){
+    float a = float(i)*2.39996, r = sqrt((float(i)+.5)/8.);
+    c += textureLod(uScene, uv+vec2(cos(a),sin(a))*r*px, max(lod-1.,0.)).rgb;
+  }
+  return c/8.;
+}
+
+float streaks(vec2 p, float scale, float speed, float seed){ // rain in the air
+  p.x += p.y*.10; p *= vec2(scale, scale*.055); p.y += uTime*speed;
+  float col = floor(p.x); p.y += h3(vec2(col,seed)).x*31.;
+  vec3 h = h3(vec2(col, floor(p.y)+seed));
+  float y = fract(p.y), x = abs(fract(p.x)-.5);
+  return step(h.x,.42)*smoothstep(.30,.0,x)*smoothstep(0.,.25,y)*smoothstep(.7,.3,y)*(.4+.6*h.y);
+}
+
+vec3 film(vec3 x){ return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.); }
+
+void main(){
+  vec2 uv = gl_FragCoord.xy/uRes, p = gl_FragCoord.xy/uRes.y;
+  float s = uStorm, wet = smoothstep(0.,.8,s);
+  float wiped = 0.;
+  vec3 d = running(p, 9., mix(.05,.85,wet), 1., wiped);
+  vec3 e = running(p+vec2(.37,0.), 15., mix(.0,.65,wet), 23., wiped); if (d.z<.01) d = e;
+  if (d.z<.01) d = sitting(p, 13., mix(.16,.50,wet), 3.);
+  if (d.z<.01) d = sitting(p+.31, 27., mix(.14,.55,wet), 9.);
+  if (d.z<.01) d = sitting(p+.77, 60., mix(.05,.55,wet)*(1.-wiped), 17.);
+
+  // a drop is a tiny wide-angle lens, so it shows the scene upside down
+  vec2 off = -d.xy*vec2(uRes.y/uRes.x,1.)*.34;
+  vec2 at = clamp(mix(uv, uv+off, d.z), .002, .998);
+  float lod = mix(mix(0.,2.3,wet)*(1.-.85*wiped), mix(.8,1.6,wet), d.z);
+  vec3 col = blurred(at, lod);
+  float fl = textureLod(uScene, at, max(lod,2.)).a*uFlash;
+  col += vec3(.62,.72,1.)*fl;
+
+  float rain = streaks(p,75.,3.6,2.)*.7 + streaks(p,130.,4.6,5.)*.55 + streaks(p,210.,5.6,8.)*.45;
+  col += rain*(1.-d.z)*smoothstep(.15,1.,s)*(vec3(.017,.021,.027)+vec3(.10,.12,.16)*fl);
+
+  // drop shading: dark meniscus, small glint
+  float rim = dot(d.xy,d.xy);
+  col *= 1.-d.z*.50*smoothstep(.35,1.,rim);
+  float glint = smoothstep(.30,.0,length(d.xy-vec2(-.30,.42)));
+  col += d.z*glint*mix(vec3(.55,.52,.46), vec3(.07,.085,.11), s);
+  // condensation lifts the blacks slightly
+  col = mix(col, vec3(.085,.10,.125), .10*wet*(1.-wiped)*(1.-d.z));
+
+  vec2 v = uv-.5; col *= 1.-dot(v,v)*mix(.35,.8,s);
+  col = pow(film(col*mix(.95,1.5,s)), vec3(1./2.2));
+  col += (h3(gl_FragCoord.xy+fract(uTime)*91.).x-.5)*.012; // grain, also hides banding
+  o = vec4(col,1.);
+}
+</script>
+
+<script>
+(function () {
+'use strict';
+// alpha stays on: with alpha:false Chromium on macOS can composite this canvas as solid black.
+// Software-only WebGL is refused too, since it would run at about 2 fps.
+const canvas = document.getElementById('sky');
+const gl = canvas.getContext('webgl2', { antialias: false, powerPreference: 'high-performance', failIfMajorPerformanceCaveat: true });
+if (!gl || !gl.getExtension('EXT_color_buffer_float')) { canvas.style.display = 'none'; return; }
+
+// ---------- programs ----------
+function program(fs) {
+  const p = gl.createProgram();
+  const vs = '#version 300 es\nvoid main(){vec2 v=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(v*2.-1.,0,1);}';
+  [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]].forEach(([type, src]) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s); gl.attachShader(p, s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s));
+  });
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) { console.error(gl.getProgramInfoLog(p)); return null; }
+  const u = {};
+  for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) {
+    const n = gl.getActiveUniform(p, i).name; u[n] = gl.getUniformLocation(p, n);
+  }
+  return { p, u };
+}
+const scene = program(document.getElementById('scene-fs').textContent.trim());
+const glass = program(document.getElementById('glass-fs').textContent.trim());
+if (!scene || !glass) { canvas.style.display = 'none'; return; }
+gl.bindVertexArray(gl.createVertexArray());
+
+// ---------- noise volume: R = billowy Perlin-Worley, G = fine Worley; tiles in 3D ----------
+let seed = 7;
+const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+const fade = t => t * t * (3 - 2 * t);
+
+function lattice(n) { // tiling value noise on an n^3 grid
+  const g = Float32Array.from({ length: n * n * n }, rnd);
+  return (x, y, z) => {
+    x *= n; y *= n; z *= n;
+    const i = Math.floor(x), j = Math.floor(y), k = Math.floor(z);
+    const u = fade(x - i), v = fade(y - j), w = fade(z - k);
+    const i0 = i % n, i1 = (i + 1) % n, j0 = (j % n) * n, j1 = ((j + 1) % n) * n, k0 = (k % n) * n * n, k1 = ((k + 1) % n) * n * n;
+    const a = g[i0 + j0 + k0] * (1 - u) + g[i1 + j0 + k0] * u, b = g[i0 + j1 + k0] * (1 - u) + g[i1 + j1 + k0] * u;
+    const c = g[i0 + j0 + k1] * (1 - u) + g[i1 + j0 + k1] * u, d = g[i0 + j1 + k1] * (1 - u) + g[i1 + j1 + k1] * u;
+    return (a * (1 - v) + b * v) * (1 - w) + (c * (1 - v) + d * v) * w;
+  };
+}
+function worley(n) { // 1 at feature points, falling to 0
+  const g = Float32Array.from({ length: n * n * n * 3 }, rnd);
+  return (x, y, z) => {
+    x *= n; y *= n; z *= n;
+    const i = Math.floor(x), j = Math.floor(y), k = Math.floor(z);
+    let m = 9;
+    for (let c = -1; c < 2; c++) for (let b = -1; b < 2; b++) for (let a = -1; a < 2; a++) {
+      const q = 3 * ((i + a + n) % n + n * ((j + b + n) % n) + n * n * ((k + c + n) % n));
+      const dx = i + a + g[q] - x, dy = j + b + g[q + 1] - y, dz = k + c + g[q + 2] - z;
+      const d = dx * dx + dy * dy + dz * dz;
+      if (d < m) m = d;
+    }
+    return Math.max(0, 1 - Math.sqrt(m));
+  };
+}
+function noiseVolume(S) {
+  const v = [4, 8, 16, 32].map(lattice), w = [4, 8, 16].map(worley);
+  const f = new Float32Array(S * S * S * 2), lo = [9, 9], hi = [-9, -9];
+  for (let z = 0, o = 0; z < S; z++) for (let y = 0; y < S; y++) for (let x = 0; x < S; x++, o += 2) {
+    const a = x / S, b = y / S, c = z / S;
+    const wa = w[0](a, b, c), wb = w[1](a, b, c), wc = w[2](a, b, c);
+    const p = v[0](a, b, c) * .53 + v[1](a, b, c) * .27 + v[2](a, b, c) * .13 + v[3](a, b, c) * .07;
+    f[o] = p * .6 + (wa * .6 + wb * .28 + wc * .12) * .4;
+    f[o + 1] = wb * .6 + wc * .4;
+    for (let k = 0; k < 2; k++) { lo[k] = Math.min(lo[k], f[o + k]); hi[k] = Math.max(hi[k], f[o + k]); }
+  }
+  return Uint8Array.from(f, (q, i) => 255 * (q - lo[i & 1]) / (hi[i & 1] - lo[i & 1]));
+}
+
+// ---------- terrain: plains near the window, foothills, then peaks ----------
+function terrain(S) {
+  const n2 = lattice(32), h = new Float32Array(S * S);
+  const smooth = (a, b, x) => fade(Math.min(1, Math.max(0, (x - a) / (b - a))));
+  // gradient noise for the ridges: value noise puts a cone at every lattice point
+  const dirs = Float32Array.from({ length: 4096 }, () => rnd() * 2 * Math.PI);
+  const grad = (x, z) => {
+    const i = Math.floor(x), j = Math.floor(z), u = x - i, v = z - j;
+    const g = (a, b) => { const q = dirs[((j + b) & 63) * 64 + ((i + a) & 63)]; return Math.cos(q) * (u - a) + Math.sin(q) * (v - b); };
+    const f = fade(u), a = g(0, 0) + (g(1, 0) - g(0, 0)) * f, b = g(0, 1) + (g(1, 1) - g(0, 1)) * f;
+    return a + (b - a) * fade(v);
+  };
+  const at = (x, z, k) => n2(((x + 64) / 64) % 1, ((z + 64) / 64) % 1, k);
+  for (let j = 0; j < S; j++) for (let i = 0; i < S; i++) {
+    const x = i / S * 32 - 16, z = j / S * 32 - 2; // km
+    const wx = x + 1.6 * (at(x * .8, z * .8, .11) - .5), wz = z + 1.6 * (at(x * .8, z * .8, .37) - .5);
+    let ridge = 0, amp = .5, fr = .32, prev = 1;
+    for (let o = 0; o < 8; o++) {
+      const r = Math.max(0, 1 - 1.9 * Math.abs(grad(wx * fr + o * 7.3, wz * fr + o * 3.7)));
+      ridge += r * r * amp * prev; prev = .35 + .65 * r * r; amp *= .5; fr *= 2.03;
+    }
+    const roll = at(x * 2.2, z * 2.2, .6) - .5;
+    const foot = smooth(2.2, 5, z + 2 * roll), peak = smooth(4.5, 10, z + 2.5 * roll);
+    const basin = smooth(.75, 1.5, z + .8 * roll) * (1 - smooth(2.8, 4.2, z + 1.5 * roll));
+    h[j * S + i] = 40 * roll - 34 * basin + foot * 420 * ridge + peak * 1750 * Math.pow(ridge, 1.5);
+  }
+  return h;
+}
+
+function texture(unit, target, wrap) {
+  const t = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(target, t);
+  gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T, gl.TEXTURE_WRAP_R].forEach(w => gl.texParameteri(target, w, wrap));
+  return t;
+}
+gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+texture(0, gl.TEXTURE_3D, gl.REPEAT);
+gl.texImage3D(gl.TEXTURE_3D, 0, gl.RG8, 64, 64, 64, 0, gl.RG, gl.UNSIGNED_BYTE, noiseVolume(64));
+const HS = 1024, heights = terrain(HS);
+texture(1, gl.TEXTURE_2D, gl.CLAMP_TO_EDGE);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, HS, HS, 0, gl.RED, gl.FLOAT, heights);
+const eye = heights[Math.round(HS * 2 / 32) * HS + HS / 2] + 55;
+
+// ---------- render targets ----------
+let targets = [], sw = 0, sh = 0, frame = 0, fresh = 0, quality = 1;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5); // full Retina costs a lot and the blur hides the difference
+  canvas.width = Math.max(1, Math.round(canvas.clientWidth * dpr));
+  canvas.height = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  const k = Math.min(1, Math.sqrt(1.0e6 / (canvas.width * canvas.height))) * quality;
+  sw = Math.max(2, Math.round(canvas.width * k)); sh = Math.max(2, Math.round(canvas.height * k));
+  targets.forEach(t => { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fb); });
+  targets = [0, 1].map(() => {
+    const tex = texture(2, gl.TEXTURE_2D, gl.CLAMP_TO_EDGE), fb = gl.createFramebuffer();
+    gl.texStorage2D(gl.TEXTURE_2D, 6, gl.RGBA16F, sw, sh);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    return { tex, fb };
+  });
+  fresh = 0;
+}
+
+// ---------- weather ----------
+const still = matchMedia('(prefers-reduced-motion: reduce)');
+const goal = () => ThemeManager.currentTheme() === 'dark' ? 1 : 0;
+let storm = goal(), time = 40, bolt = [0, 2600, 9000], strike = 5, flash = 0;
+
+function weather(dt) {
+  if (still.matches) { storm = goal(); flash = 0; return; }
+  time += dt;
+  const step = dt / 9; // seconds for the storm to clear or build
+  storm += Math.max(-step, Math.min(step, goal() - storm));
+  // Lightning: one soft swell inside the cloud, 5-14 s apart, so it never strobes.
+  strike -= dt;
+  const since = -strike;
+  flash = since > 0 ? Math.min(since / .10, 1) * Math.exp(-since * 2.6) * (.8 + .2 * Math.cos(since * 14)) * 1.5 * storm * storm : 0;
+  if (since > 2.5) {
+    bolt = [(Math.random() - .5) * 13000, 2300 + Math.random() * 900, 5000 + Math.random() * 6000];
+    strike = 2.5 + Math.random() * 9;
+  }
+}
+
+function draw() {
+  const src = targets[frame & 1], dst = targets[(frame + 1) & 1];
+  gl.activeTexture(gl.TEXTURE2);
+  gl.useProgram(scene.p);
+  gl.bindTexture(gl.TEXTURE_2D, src.tex);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fb);
+  gl.viewport(0, 0, sw, sh);
+  const s = scene.u;
+  gl.uniform1i(s.uNoise, 0); gl.uniform1i(s.uHeight, 1); gl.uniform1i(s.uPrev, 2);
+  gl.uniform2f(s.uRes, sw, sh); gl.uniform1f(s.uTime, time); gl.uniform1f(s.uFrame, frame % 1024);
+  gl.uniform1f(s.uStorm, fade(storm)); gl.uniform1f(s.uEye, eye); gl.uniform3fv(s.uBolt, bolt);
+  gl.uniform1f(s.uBlend, Math.max(1 / (fresh + 1), .07));
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  gl.useProgram(glass.p);
+  gl.bindTexture(gl.TEXTURE_2D, dst.tex);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  const g = glass.u;
+  gl.uniform1i(g.uScene, 2); gl.uniform2f(g.uRes, canvas.width, canvas.height);
+  gl.uniform1f(g.uTime, time); gl.uniform1f(g.uStorm, fade(storm)); gl.uniform1f(g.uFlash, flash);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  frame++; fresh++;
+}
+
+// ---------- loop ----------
+let last = 0, slow = 0, count = 0, running = false;
+function tick(now) {
+  const raw = Math.max(0, now - last); last = now; // rAF time can precede wake()
+  weather(Math.min(raw, 50) / 1000);
+  draw();
+  // Slow GPU: shrink the scene pass until it keeps up.
+  if (raw < 500) { slow += raw; count++; }
+  if (count === 60) {
+    if (slow / count > 26 && quality > .4) { quality *= .78; resize(); }
+    slow = count = 0;
+  }
+  // Reduced motion: let the still image converge, then stop.
+  if (still.matches && fresh > 48) { running = false; return; }
+  requestAnimationFrame(tick);
+}
+function wake() { fresh = still.matches ? 0 : fresh; if (!running) { running = true; last = performance.now(); requestAnimationFrame(tick); } }
+
+window.addEventListener('resize', () => { resize(); wake(); });
+document.addEventListener('themechange', wake);
+still.addEventListener('change', wake);
+canvas.addEventListener('webglcontextlost', () => { canvas.style.display = 'none'; });
+resize(); wake();
+// for checking frame rate from the console
+window.stormStats = () => ({ quality, frame, storm, sw, sh });
+}());
+</script>
+</body>
+</html>
